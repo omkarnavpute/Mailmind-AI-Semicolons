@@ -1,0 +1,115 @@
+import os, json, base64, hashlib, tempfile
+from typing import List
+from datetime import datetime , timezone
+from email.mime.text import MIMEText
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from google.auth.transport.requests import Request
+
+SCOPES = [
+    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/gmail.compose',
+    'https://www.googleapis.com/auth/gmail.modify'
+]
+
+class MailClient:
+    def __init__(self, client_secret_upload):
+        if not client_secret_upload:
+            raise ValueError("⚠️ You must upload a client_secret.json file.")
+
+        content = client_secret_upload.read()
+        hash_key = hashlib.md5(content).hexdigest()[:8]
+        tmp_path = os.path.join(tempfile.gettempdir(), f"client_secret_{hash_key}.json")
+        with open(tmp_path, "wb") as f:
+            f.write(content)
+        self.client_secret_path = tmp_path
+
+        self.token_path = os.path.join(tempfile.gettempdir(), f"token_{hash_key}.json")
+
+        self._service = None
+
+    def _ensure_credentials(self):
+        if self._service:
+            return self._service
+
+        creds = None
+        if os.path.exists(self.token_path):
+            try:
+                creds = Credentials.from_authorized_user_file(self.token_path, SCOPES)
+            except Exception:
+                creds = None
+
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                try:
+                    creds.refresh(Request())
+                except Exception:
+                    creds = None
+            if not creds:
+                flow = InstalledAppFlow.from_client_secrets_file(self.client_secret_path, SCOPES)
+                creds = flow.run_local_server(port=0)
+                with open(self.token_path, 'w') as token:
+                    token.write(creds.to_json())
+
+        self._service = build('gmail', 'v1', credentials=creds)
+        return self._service
+
+    def fetch_emails(self, limit=100) -> List[dict]:
+        """Fetch emails from Gmail inbox"""
+        service = self._ensure_credentials()
+        resp = service.users().messages().list(
+            userId='me', labelIds=['INBOX'], maxResults=limit
+        ).execute()
+        messages = resp.get('messages', [])
+        emails = []
+
+        for m in messages:
+            msg = service.users().messages().get(
+                userId='me', id=m['id'], format='full'
+            ).execute()
+            payload = msg.get('payload', {})
+            headers = payload.get('headers', [])
+
+            subject = next((h['value'] for h in headers if h['name'].lower() == 'subject'), '(no subject)')
+            sender = next((h['value'] for h in headers if h['name'].lower() == 'from'), '(unknown)')
+            snippet = msg.get('snippet', '')
+            internal_ms = int(msg.get('internalDate', '0'))
+
+            date_iso = None
+            if internal_ms:
+                date_iso = datetime.fromtimestamp(internal_ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+            attachments = []
+            def walk_parts(part):
+                if part.get('filename') and part.get('filename').strip():
+                    attachments.append(part['filename'])
+                for p in part.get('parts', []) or []:
+                    walk_parts(p)
+            walk_parts(payload)
+
+            emails.append({
+                'id': msg.get('id'),
+                'threadId': msg.get('threadId'),
+                'subject': subject,
+                'from': sender,
+                'snippet': snippet,
+                'date': date_iso,
+                'attachments': attachments
+            })
+
+        return emails
+
+    def send_reply(self, to_email, subject, body_text, thread_id):
+        """Send a reply to an existing thread"""
+        service = self._ensure_credentials()
+        message = MIMEText(body_text)
+        message['to'] = to_email
+        message['subject'] = "Re: " + subject
+        raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode()
+
+        send_result = service.users().messages().send(
+            userId='me',
+            body={'raw': raw_message, 'threadId': thread_id}
+        ).execute()
+        return send_result

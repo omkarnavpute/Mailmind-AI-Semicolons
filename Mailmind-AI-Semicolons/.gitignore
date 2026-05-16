@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+token.json
+client_secret.json
+*.sqlite3
+.DS_Store
+
+# VSCode
+.vscode/
+
+# Streamlit
+.streamlit/
+
+# Virtual env
+.venv/
+env/
+venv/
